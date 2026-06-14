@@ -1647,7 +1647,10 @@ start_tunnel() {
     tunnel_pid_file=$(_pid_file "$name")
 
     log_info "Starting tunnel '${name}' (${tunnel_type})..."
-    log_debug "Command: ${ssh_cmd[*]}"
+    # Redact identity key paths from debug log to avoid information leakage
+    local _redacted_cmd="${ssh_cmd[*]}"
+    _redacted_cmd=$(printf '%s' "$_redacted_cmd" | sed -E 's|(-i )[^ ]+|\1[REDACTED]|g')
+    log_debug "Command: ${_redacted_cmd}"
 
     # Password-based auth via sshpass or SSH_ASKPASS
     local _st_password="${_sp[SSH_PASSWORD]:-}"
@@ -3713,12 +3716,8 @@ _obfs_generate_psk() {
         _psk=$(head -c 32 /dev/urandom 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n') || true
     fi
     if [[ -z "$_psk" ]]; then
-        # Last resort: bash $RANDOM (weaker but functional)
-        local _i
-        for _i in 1 2 3 4 5 6 7 8; do
-            printf '%08x' "$RANDOM$RANDOM" 2>/dev/null
-        done
-        return 0
+        log_error "Cannot generate secure PSK: neither openssl nor /dev/urandom available"
+        return 1
     fi
     printf '%s' "$_psk"
     return 0
@@ -4980,10 +4979,11 @@ update_tunnelforge() {
         return 1
     fi
 
-    # Download latest script to temp file
+    # Download latest script to temp file (use TMP_DIR for restrictive permissions)
     printf "  Checking for updates..." >/dev/tty
     local _tmp_file=""
-    _tmp_file=$(mktemp /tmp/tunnelforge-update.XXXXXX) || { log_error "Failed to create temp file"; return 1; }
+    _tmp_file=$(mktemp "${TMP_DIR}/tunnelforge-update.XXXXXX") || { log_error "Failed to create temp file"; return 1; }
+    chmod 600 "$_tmp_file" 2>/dev/null || true
 
     if ! curl -sf --connect-timeout 10 --max-time 60 \
         "https://raw.githubusercontent.com/${GITHUB_REPO}/main/tunnelforge.sh" \
@@ -5698,8 +5698,12 @@ _tg_cmd_response() {
                         [[ -n "$_pub" ]] && _h="$_pub"
                         local _st="STOPPED"
                         is_tunnel_running "$_n" 2>/dev/null && _st="ALIVE"
+                        local _masked_psk="N/A"
+                        if [[ -n "${_cp[OBFS_PSK]:-}" ]]; then
+                            _masked_psk="****${_cp[OBFS_PSK]: -8}"
+                        fi
                         _cfg_lines="${_cfg_lines}$(printf '┌── %s [%s]\n│ Server: %s\n│ Port: %s\n│ SOCKS5: 127.0.0.1:%s\n│ PSK: %s\n└──\n\n' \
-                            "$_n" "$_st" "$_h" "$_olp" "${_cp[LOCAL_PORT]:-1080}" "${_cp[OBFS_PSK]:-N/A}")"
+                            "$_n" "$_st" "$_h" "$_olp" "${_cp[LOCAL_PORT]:-1080}" "$_masked_psk")"
                     fi
                 fi
             done < <(list_profiles 2>/dev/null)
