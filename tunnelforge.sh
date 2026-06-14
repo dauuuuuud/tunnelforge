@@ -590,6 +590,114 @@ get_term_width() {
     tput cols 2>/dev/null || echo 80
 }
 
+# ── Shared: Bind-address validation ──
+# Validates an address suitable for binding (IPv4, IPv6, "localhost", "*").
+# Returns 0 if valid, 1 otherwise.
+validate_bind_addr() {
+    local addr="$1"
+    validate_ip "$addr" || validate_ip6 "$addr" || [[ "$addr" == "localhost" ]] || [[ "$addr" == "*" ]]
+}
+
+# ── Shared: Section header printer ──
+# Usage: print_section_header "Title" [color] [output]
+#   color defaults to BOLD_CYAN, output defaults to stdout
+#   Use "red" for BOLD_RED, "green" for BOLD_GREEN
+print_section_header() {
+    local title="$1"
+    local color="${2:-}"
+    local out="${3:-}"
+    local c="$BOLD_CYAN"
+    case "${color}" in
+        red)   c="$BOLD_RED" ;;
+        green) c="$BOLD_GREEN" ;;
+        cyan)  c="$BOLD_CYAN" ;;
+    esac
+    if [[ "$out" == "tty" ]]; then
+        printf "\n${c}═══ %s ═══${RESET}\n\n" "$title" >/dev/tty
+    else
+        printf "\n${c}═══ %s ═══${RESET}\n\n" "$title"
+    fi
+}
+
+# ── Shared: File locking (flock with mkdir fallback) ──
+# Usage:
+#   local _lock_state=""
+#   _acquire_lock "/path/to/file.lock" _lock_state [timeout_tries] [label] || return 1
+#   ...critical section...
+#   _release_lock _lock_state
+#
+# _lock_state is a colon-separated string: "type:fd_or_dir:lock_path"
+_acquire_lock() {
+    local lock_path="$1"
+    local -n _al_state_ref="$2"
+    local max_tries="${3:-20}"
+    local label="${4:-lock}"
+
+    if command -v flock &>/dev/null; then
+        local _al_fd
+        exec {_al_fd}>"${lock_path}" 2>/dev/null || { log_error "Could not open lock file for '${label}'"; return 1; }
+        flock -w $(( max_tries / 2 )) "$_al_fd" 2>/dev/null || { log_error "Could not acquire ${label}"; exec {_al_fd}>&- 2>/dev/null || true; return 1; }
+        _al_state_ref="flock:${_al_fd}:${lock_path}"
+    else
+        local lock_dir="${lock_path}.lck"
+        local _al_try=0
+        while ! mkdir "$lock_dir" 2>/dev/null; do
+            local _al_stale_pid=""
+            _al_stale_pid=$(cat "${lock_dir}/pid" 2>/dev/null) || true
+            if [[ -n "$_al_stale_pid" ]] && ! kill -0 "$_al_stale_pid" 2>/dev/null; then
+                rm -f "${lock_dir}/pid" 2>/dev/null || true
+                rmdir "$lock_dir" 2>/dev/null || true
+                continue
+            fi
+            if (( ++_al_try >= max_tries )); then log_error "Could not acquire ${label}"; return 1; fi
+            sleep 0.5
+        done
+        printf '%s' "$$" > "${lock_dir}/pid" 2>/dev/null || true
+        _al_state_ref="mkdir:${lock_dir}:${lock_path}"
+    fi
+}
+
+_release_lock() {
+    local -n _rl_state_ref="$1"
+    [[ -z "${_rl_state_ref:-}" ]] && return 0
+    local type="${_rl_state_ref%%:*}"
+    local rest="${_rl_state_ref#*:}"
+    local resource="${rest%%:*}"
+
+    case "$type" in
+        flock)
+            exec {resource}>&- 2>/dev/null || true
+            ;;
+        mkdir)
+            rm -f "${resource}/pid" 2>/dev/null || true
+            rmdir "$resource" 2>/dev/null || true
+            ;;
+    esac
+    _rl_state_ref=""
+}
+
+# ── Shared: Atomic file write ──
+# Writes content from stdin to dest atomically (tmp+chmod+mv with cross-fs fallback).
+# Usage: generate_content | _atomic_write "/path/to/dest" [mode]
+_atomic_write() {
+    local dest="$1"
+    local mode="${2:-600}"
+    local tmp_file
+    tmp_file=$(mktemp "${TMP_DIR}/atomic.XXXXXX")
+
+    cat > "$tmp_file"
+    chmod "$mode" "$tmp_file" 2>/dev/null || true
+
+    if mv "$tmp_file" "$dest" 2>/dev/null || \
+       { cp "$tmp_file" "${dest}.tmp.$$" 2>/dev/null && \
+         mv "${dest}.tmp.$$" "$dest" 2>/dev/null && \
+         rm -f "$tmp_file" 2>/dev/null; }; then
+        return 0
+    fi
+    rm -f "$tmp_file" "${dest}.tmp.$$" 2>/dev/null
+    return 1
+}
+
 # ============================================================================
 # OS DETECTION & PACKAGE MANAGEMENT
 # ============================================================================
@@ -845,73 +953,33 @@ save_settings() {
     local config_file="${1:-$MAIN_CONFIG}"
 
     # Acquire file-level lock to prevent concurrent writer races
-    local _ss_lock_fd="" _ss_lock_dir=""
-    _ss_unlock() {
-        if [[ -n "${_ss_lock_fd:-}" ]]; then exec {_ss_lock_fd}>&- 2>/dev/null || true; fi
-        if [[ -n "${_ss_lock_dir:-}" ]]; then
-            rm -f "${_ss_lock_dir}/pid" 2>/dev/null || true
-            rmdir "${_ss_lock_dir}" 2>/dev/null || true
-            _ss_lock_dir=""
-        fi
-    }
-    if command -v flock &>/dev/null; then
-        exec {_ss_lock_fd}>"${config_file}.lock"
-        flock -w 5 "$_ss_lock_fd" 2>/dev/null || { log_warn "Could not acquire settings lock"; _ss_unlock; return 1; }
-    else
-        _ss_lock_dir="${config_file}.lck"
-        local _ss_try=0
-        while ! mkdir "$_ss_lock_dir" 2>/dev/null; do
-            local _ss_stale_pid=""
-            _ss_stale_pid=$(cat "${_ss_lock_dir}/pid" 2>/dev/null) || true
-            if [[ -n "$_ss_stale_pid" ]] && ! kill -0 "$_ss_stale_pid" 2>/dev/null; then
-                rm -f "${_ss_lock_dir}/pid" 2>/dev/null || true
-                rmdir "$_ss_lock_dir" 2>/dev/null || true
-                continue
-            fi
-            if (( ++_ss_try >= 10 )); then log_warn "Could not acquire settings lock"; return 1; fi
-            sleep 0.5
-        done
-        printf '%s' "$$" > "${_ss_lock_dir}/pid" 2>/dev/null || true
-    fi
-
-    local tmp_file
-    tmp_file=$(mktemp "${TMP_DIR}/config.XXXXXX")
+    local _ss_lock=""
+    _acquire_lock "${config_file}.lock" _ss_lock 10 "settings lock" || return 1
 
     mkdir -p "$(dirname "$config_file")" 2>/dev/null || true
 
-    cat > "$tmp_file" <<'HEADER'
-# ============================================================================
-# TunnelForge Configuration
-# Generated automatically — edit with care
-# ============================================================================
-HEADER
+    local _ss_content=""
+    _ss_content+=$'# ============================================================================\n'
+    _ss_content+=$'# TunnelForge Configuration\n'
+    _ss_content+=$'# Generated automatically \xe2\x80\x94 edit with care\n'
+    _ss_content+=$'# ============================================================================\n'
 
     local key _sv
-    {
-        for key in "${CONFIG_WHITELIST[@]}"; do
-            if [[ -n "${CONFIG[$key]+x}" ]]; then
-                _sv="${CONFIG[$key]//$'\n'/}"
-                _sv="${_sv//\'/\'\\\'\'}"
-                printf "%s='%s'\n" "$key" "$_sv"
-            fi
-        done
-    } >> "$tmp_file"
+    for key in "${CONFIG_WHITELIST[@]}"; do
+        if [[ -n "${CONFIG[$key]+x}" ]]; then
+            _sv="${CONFIG[$key]//$'\n'/}"
+            _sv="${_sv//\'/\'\\\'\'}"
+            _ss_content+="$(printf "%s='%s'\n" "$key" "$_sv")"
+        fi
+    done
 
-    # Set permissions before mv so there's no window of insecure perms
-    chmod 600 "$tmp_file" 2>/dev/null || true
-    # mv fails across filesystems (/tmp → /etc), fall back to cp to same-dir temp then mv
-    if mv "$tmp_file" "$config_file" 2>/dev/null || \
-       { cp "$tmp_file" "${config_file}.tmp.$$" 2>/dev/null && \
-         mv "${config_file}.tmp.$$" "$config_file" 2>/dev/null && \
-         rm -f "$tmp_file" 2>/dev/null; }; then
+    if printf '%s' "$_ss_content" | _atomic_write "$config_file"; then
         log_debug "Settings saved to: ${config_file}"
-        _ss_unlock
+        _release_lock _ss_lock
         return 0
     fi
-    rm -f "${config_file}.tmp.$$" 2>/dev/null
-    rm -f "$tmp_file" 2>/dev/null
     log_error "Failed to save settings to: ${config_file}"
-    _ss_unlock
+    _release_lock _ss_lock
     return 1
 }
 
@@ -1090,39 +1158,10 @@ _save_profile_data() {
     mkdir -p "$(dirname "$file")" 2>/dev/null || true
 
     # Acquire file-level lock to prevent concurrent writer races
-    local _spd_lock_fd="" _spd_lock_dir=""
-    _spd_unlock() {
-        if [[ -n "${_spd_lock_fd:-}" ]]; then exec {_spd_lock_fd}>&- 2>/dev/null || true; fi
-        if [[ -n "${_spd_lock_dir:-}" ]]; then
-            rm -f "${_spd_lock_dir}/pid" 2>/dev/null || true
-            rmdir "${_spd_lock_dir}" 2>/dev/null || true
-            _spd_lock_dir=""
-        fi
-    }
-    if command -v flock &>/dev/null; then
-        exec {_spd_lock_fd}>"${file}.lock"
-        flock -w 5 "$_spd_lock_fd" 2>/dev/null || { log_warn "Could not acquire profile lock"; _spd_unlock; return 1; }
-    else
-        _spd_lock_dir="${file}.lck"
-        local _spd_try=0
-        while ! mkdir "$_spd_lock_dir" 2>/dev/null; do
-            local _spd_stale_pid=""
-            _spd_stale_pid=$(cat "${_spd_lock_dir}/pid" 2>/dev/null) || true
-            if [[ -n "$_spd_stale_pid" ]] && ! kill -0 "$_spd_stale_pid" 2>/dev/null; then
-                rm -f "${_spd_lock_dir}/pid" 2>/dev/null || true
-                rmdir "$_spd_lock_dir" 2>/dev/null || true
-                continue
-            fi
-            if (( ++_spd_try >= 10 )); then log_warn "Could not acquire profile lock"; return 1; fi
-            sleep 0.5
-        done
-        printf '%s' "$$" > "${_spd_lock_dir}/pid" 2>/dev/null || true
-    fi
+    local _spd_lock=""
+    _acquire_lock "${file}.lock" _spd_lock 10 "profile lock" || return 1
 
-    local tmp_file
-    tmp_file=$(mktemp "${TMP_DIR}/profile.XXXXXX")
-
-    {
+    if ! {
         printf "# TunnelForge Profile\n"
         printf "# Generated: %s\n\n" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
         local _sv field
@@ -1133,21 +1172,12 @@ _save_profile_data() {
                 printf "%s='%s'\n" "$field" "$_sv"
             fi
         done
-    } > "$tmp_file"
-
-    # Set permissions before mv so there's no window of insecure perms
-    chmod 600 "$tmp_file" 2>/dev/null || true
-    # mv fails across filesystems (/tmp → /opt), fall back to cp to same-dir temp then mv
-    if ! { mv "$tmp_file" "$file" 2>/dev/null || \
-           { cp "$tmp_file" "${file}.tmp.$$" 2>/dev/null && \
-             mv "${file}.tmp.$$" "$file" 2>/dev/null && \
-             rm -f "$tmp_file" 2>/dev/null; }; }; then
-        rm -f "$tmp_file" "${file}.tmp.$$" 2>/dev/null
+    } | _atomic_write "$file"; then
         log_error "Failed to save profile: ${file}"
-        _spd_unlock
+        _release_lock _spd_lock
         return 1
     fi
-    _spd_unlock
+    _release_lock _spd_lock
 }
 
 save_profile() {
@@ -1521,35 +1551,8 @@ start_tunnel() {
     local name="$1"
 
     # Per-profile lock to prevent concurrent start/stop races
-    local _st_lock_fd="" _st_lock_dir=""
-    _st_unlock() {
-        if [[ -n "${_st_lock_fd:-}" ]]; then exec {_st_lock_fd}>&- 2>/dev/null || true; fi
-        if [[ -n "${_st_lock_dir:-}" ]]; then
-            rm -f "${_st_lock_dir}/pid" 2>/dev/null || true
-            rmdir "${_st_lock_dir}" 2>/dev/null || true
-            _st_lock_dir=""
-        fi
-        rm -f "${PID_DIR}/${name}.lock" 2>/dev/null || true
-    }
-    if command -v flock &>/dev/null; then
-        exec {_st_lock_fd}>"${PID_DIR}/${name}.lock" 2>/dev/null || { log_error "Could not open lock file for '${name}'"; return 1; }
-        flock -w 10 "$_st_lock_fd" 2>/dev/null || { log_error "Could not acquire lock for '${name}'"; _st_unlock; return 1; }
-    else
-        _st_lock_dir="${PID_DIR}/${name}.lck"
-        local _st_try=0
-        while ! mkdir "$_st_lock_dir" 2>/dev/null; do
-            local _st_stale_pid=""
-            _st_stale_pid=$(cat "${_st_lock_dir}/pid" 2>/dev/null) || true
-            if [[ -n "$_st_stale_pid" ]] && ! kill -0 "$_st_stale_pid" 2>/dev/null; then
-                rm -f "${_st_lock_dir}/pid" 2>/dev/null || true
-                rmdir "$_st_lock_dir" 2>/dev/null || true
-                continue
-            fi
-            if (( ++_st_try >= 20 )); then log_error "Could not acquire lock for '${name}'"; _st_lock_dir=""; return 1; fi
-            sleep 0.5
-        done
-        printf '%s' "$$" > "${_st_lock_dir}/pid" 2>/dev/null || true
-    fi
+    local _st_lock=""
+    _acquire_lock "${PID_DIR}/${name}.lock" _st_lock 20 "'${name}'" || return 1
 
     # Rotate logs if needed
     rotate_logs 2>/dev/null || true
@@ -1558,16 +1561,16 @@ start_tunnel() {
     profile_file=$(_profile_path "$name")
     if [[ ! -f "$profile_file" ]]; then
         log_error "Profile '${name}' not found"
-        _st_unlock; return 1
+        _release_lock _st_lock; return 1
     fi
 
     if is_tunnel_running "$name"; then
         log_warn "Tunnel '${name}' is already running (PID: $(get_tunnel_pid "$name"))"
-        _st_unlock; return 2
+        _release_lock _st_lock; return 2
     fi
 
     local -A _sp
-    load_profile "$name" _sp || { _st_unlock; return 1; }
+    load_profile "$name" _sp || { _release_lock _st_lock; return 1; }
 
     local tunnel_type="${_sp[TUNNEL_TYPE]:-socks5}"
     local ssh_host="${_sp[SSH_HOST]}"
@@ -1586,23 +1589,23 @@ start_tunnel() {
     # Validate port numbers
     if [[ -n "$local_port" ]] && ! validate_port "$local_port"; then
         log_error "Invalid LOCAL_PORT '${local_port}' in profile '${name}'"
-        _st_unlock; return 1
+        _release_lock _st_lock; return 1
     fi
     if [[ -n "${_sp[REMOTE_PORT]:-}" ]] && ! validate_port "${_sp[REMOTE_PORT]}"; then
         log_error "Invalid REMOTE_PORT '${_sp[REMOTE_PORT]}' in profile '${name}'"
-        _st_unlock; return 1
+        _release_lock _st_lock; return 1
     fi
 
     if [[ -z "$ssh_host" ]]; then
         log_error "SSH host not configured for profile '${name}'"
-        _st_unlock; return 1
+        _release_lock _st_lock; return 1
     fi
 
     # Validate openssl is available for TLS obfuscation
     if [[ "${_sp[OBFS_MODE]:-none}" == "stunnel" ]]; then
         if ! command -v openssl &>/dev/null; then
             log_error "openssl required for TLS obfuscation but not found"
-            _st_unlock; return 1
+            _release_lock _st_lock; return 1
         fi
         log_debug "TLS obfuscation enabled (port ${_sp[OBFS_PORT]:-443})"
     fi
@@ -1611,16 +1614,16 @@ start_tunnel() {
     if [[ "$tunnel_type" == "local" ]]; then
         if [[ -z "${_sp[REMOTE_HOST]:-}" ]] || [[ -z "${_sp[REMOTE_PORT]:-}" ]]; then
             log_error "Local forward requires REMOTE_HOST and REMOTE_PORT"
-            _st_unlock; return 1
+            _release_lock _st_lock; return 1
         fi
         if [[ -z "${_sp[LOCAL_PORT]:-}" ]]; then
             log_error "Local forward requires LOCAL_PORT"
-            _st_unlock; return 1
+            _release_lock _st_lock; return 1
         fi
     elif [[ "$tunnel_type" == "remote" ]]; then
         if [[ -z "${_sp[REMOTE_PORT]:-}" ]] || [[ -z "${_sp[LOCAL_PORT]:-}" ]]; then
             log_error "Remote forward requires REMOTE_PORT and LOCAL_PORT"
-            _st_unlock; return 1
+            _release_lock _st_lock; return 1
         fi
     fi
 
@@ -1628,18 +1631,18 @@ start_tunnel() {
     if [[ "$tunnel_type" != "remote" ]] && [[ -n "$local_port" ]]; then
         if is_port_in_use "$local_port" "$bind_addr"; then
             log_error "Port ${local_port} is already in use"
-            _st_unlock; return 1
+            _release_lock _st_lock; return 1
         fi
     fi
 
     # Build SSH command
     local -a ssh_cmd
     local _build_output
-    _build_output=$(build_tunnel_cmd "$name") || { log_error "Failed to build SSH command for '${name}'"; _st_unlock; return 1; }
+    _build_output=$(build_tunnel_cmd "$name") || { log_error "Failed to build SSH command for '${name}'"; _release_lock _st_lock; return 1; }
     mapfile -t ssh_cmd <<< "$_build_output"
     if [[ ${#ssh_cmd[@]} -eq 0 ]]; then
         log_error "Failed to build SSH command for '${name}'"
-        _st_unlock; return 1
+        _release_lock _st_lock; return 1
     fi
 
     local tunnel_log tunnel_pid_file
@@ -1746,13 +1749,13 @@ start_tunnel() {
             _pid_tmp=$(mktemp "${tunnel_pid_file}.XXXXXX") || {
                 log_error "Cannot create PID temp file"
                 unset AUTOSSH_PIDFILE AUTOSSH_LOGFILE AUTOSSH_POLL AUTOSSH_GATETIME AUTOSSH_FIRST_POLL AUTOSSH_LOGLEVEL
-                _st_cleanup_auth; _st_unlock; return 1
+                _st_cleanup_auth; _release_lock _st_lock; return 1
             }
             printf '%s\n' "$bg_pid" > "$_pid_tmp" && mv -f "$_pid_tmp" "$tunnel_pid_file" || {
                 rm -f "$_pid_tmp" 2>/dev/null
                 log_error "Failed to write PID file for '${name}'"
                 unset AUTOSSH_PIDFILE AUTOSSH_LOGFILE AUTOSSH_POLL AUTOSSH_GATETIME AUTOSSH_FIRST_POLL AUTOSSH_LOGLEVEL
-                _st_cleanup_auth; _st_unlock; return 1
+                _st_cleanup_auth; _release_lock _st_lock; return 1
             }
         fi
 
@@ -1776,7 +1779,7 @@ start_tunnel() {
             sleep 3
             if ! kill -0 "$bg_pid" 2>/dev/null; then
                 log_error "SSH connection failed for '${name}'"
-                _st_cleanup_auth; _st_unlock; return 1
+                _st_cleanup_auth; _release_lock _st_lock; return 1
             fi
         else
             # Use -f so SSH authenticates in foreground (password prompt works)
@@ -1786,7 +1789,7 @@ start_tunnel() {
 
             if (( _ssh_rc != 0 )); then
                 log_error "SSH connection failed for '${name}'"
-                _st_unlock; return 1
+                _release_lock _st_lock; return 1
             fi
 
             # Jump tunnels with multi-hop take longer to bind the listening port
@@ -1817,16 +1820,16 @@ start_tunnel() {
 
             if [[ -z "$bg_pid" ]]; then
                 log_error "Could not find SSH process for '${name}'"
-                _st_cleanup_auth; _st_unlock; return 1
+                _st_cleanup_auth; _release_lock _st_lock; return 1
             fi
         fi
 
         local _pid_tmp
-        _pid_tmp=$(mktemp "${tunnel_pid_file}.XXXXXX") || { log_error "Cannot create PID temp file"; _st_cleanup_auth; _st_unlock; return 1; }
+        _pid_tmp=$(mktemp "${tunnel_pid_file}.XXXXXX") || { log_error "Cannot create PID temp file"; _st_cleanup_auth; _release_lock _st_lock; return 1; }
         printf '%s\n' "$bg_pid" > "$_pid_tmp" && mv -f "$_pid_tmp" "$tunnel_pid_file" || {
             rm -f "$_pid_tmp" 2>/dev/null
             log_error "Failed to write PID file for '${name}'"
-            _st_cleanup_auth; _st_unlock; return 1
+            _st_cleanup_auth; _release_lock _st_lock; return 1
         }
     fi
 
@@ -1874,14 +1877,14 @@ start_tunnel() {
                 log_warn "Inbound TLS wrapper failed — tunnel running WITHOUT inbound protection"
             fi
         fi
-        _st_unlock; return 0
+        _release_lock _st_lock; return 0
     else
         log_error "Tunnel '${name}' failed to start"
         log_info  "Check logs: ${tunnel_log}"
         _notify_tunnel_fail "$name" || true
         _st_cleanup_auth
         rm -f "$tunnel_pid_file" 2>/dev/null || true
-        _st_unlock; return 1
+        _release_lock _st_lock; return 1
     fi
 }
 
@@ -1889,35 +1892,8 @@ stop_tunnel() {
     local name="$1"
 
     # Per-profile lock to prevent concurrent start/stop races
-    local _stp_lock_fd="" _stp_lock_dir=""
-    _stp_unlock() {
-        if [[ -n "${_stp_lock_fd:-}" ]]; then exec {_stp_lock_fd}>&- 2>/dev/null || true; fi
-        if [[ -n "${_stp_lock_dir:-}" ]]; then
-            rm -f "${_stp_lock_dir}/pid" 2>/dev/null || true
-            rmdir "${_stp_lock_dir}" 2>/dev/null || true
-            _stp_lock_dir=""
-        fi
-        rm -f "${PID_DIR}/${name}.lock" 2>/dev/null || true
-    }
-    if command -v flock &>/dev/null; then
-        exec {_stp_lock_fd}>"${PID_DIR}/${name}.lock" 2>/dev/null || { log_error "Could not open lock file for '${name}'"; return 1; }
-        flock -w 10 "$_stp_lock_fd" 2>/dev/null || { log_error "Could not acquire lock for '${name}'"; _stp_unlock; return 1; }
-    else
-        _stp_lock_dir="${PID_DIR}/${name}.lck"
-        local _stp_try=0
-        while ! mkdir "$_stp_lock_dir" 2>/dev/null; do
-            local _stp_stale_pid=""
-            _stp_stale_pid=$(cat "${_stp_lock_dir}/pid" 2>/dev/null) || true
-            if [[ -n "$_stp_stale_pid" ]] && ! kill -0 "$_stp_stale_pid" 2>/dev/null; then
-                rm -f "${_stp_lock_dir}/pid" 2>/dev/null || true
-                rmdir "$_stp_lock_dir" 2>/dev/null || true
-                continue
-            fi
-            if (( ++_stp_try >= 20 )); then log_error "Could not acquire lock for '${name}'"; return 1; fi
-            sleep 0.5
-        done
-        printf '%s' "$$" > "${_stp_lock_dir}/pid" 2>/dev/null || true
-    fi
+    local _stp_lock=""
+    _acquire_lock "${PID_DIR}/${name}.lock" _stp_lock 20 "'${name}'" || return 1
 
     if ! is_tunnel_running "$name"; then
         log_warn "Tunnel '${name}' is not running"
@@ -1932,7 +1908,7 @@ stop_tunnel() {
                 disable_dns_leak_protection || log_warn "DNS leak protection disable failed for stale tunnel"
             fi
         fi
-        _stp_unlock; return 0
+        _release_lock _stp_lock; return 0
     fi
 
     local tunnel_pid tunnel_pid_file
@@ -1992,10 +1968,10 @@ stop_tunnel() {
         log_success "Tunnel '${name}' stopped"
         log_file "info" "Tunnel '${name}' stopped" || true
         _notify_tunnel_stop "$name" || true
-        _stp_unlock; return 0
+        _release_lock _stp_lock; return 0
     else
         log_error "Failed to stop tunnel '${name}'"
-        _stp_unlock; return 1
+        _release_lock _stp_lock; return 1
     fi
 }
 
@@ -2004,42 +1980,15 @@ restart_tunnel() {
 
     # Hold a restart lock across the entire stop+start sequence
     # to prevent another process from starting during the gap
-    local _rt_lock_fd="" _rt_lock_dir=""
-    _rt_unlock() {
-        if [[ -n "${_rt_lock_fd:-}" ]]; then exec {_rt_lock_fd}>&- 2>/dev/null || true; fi
-        if [[ -n "${_rt_lock_dir:-}" ]]; then
-            rm -f "${_rt_lock_dir}/pid" 2>/dev/null || true
-            rmdir "${_rt_lock_dir}" 2>/dev/null || true
-            _rt_lock_dir=""
-        fi
-        rm -f "${PID_DIR}/${name}.restart.lock" 2>/dev/null || true
-    }
-    if command -v flock &>/dev/null; then
-        exec {_rt_lock_fd}>"${PID_DIR}/${name}.restart.lock" 2>/dev/null || { log_error "Could not open restart lock file for '${name}'"; return 1; }
-        flock -w 10 "$_rt_lock_fd" 2>/dev/null || { log_error "Could not acquire restart lock for '${name}'"; _rt_unlock; return 1; }
-    else
-        _rt_lock_dir="${PID_DIR}/${name}.restart.lck"
-        local _rt_try=0
-        while ! mkdir "$_rt_lock_dir" 2>/dev/null; do
-            local _rt_stale_pid=""
-            _rt_stale_pid=$(cat "${_rt_lock_dir}/pid" 2>/dev/null) || true
-            if [[ -n "$_rt_stale_pid" ]] && ! kill -0 "$_rt_stale_pid" 2>/dev/null; then
-                rm -f "${_rt_lock_dir}/pid" 2>/dev/null || true
-                rmdir "$_rt_lock_dir" 2>/dev/null || true
-                continue
-            fi
-            if (( ++_rt_try >= 20 )); then log_error "Could not acquire restart lock for '${name}'"; return 1; fi
-            sleep 0.5
-        done
-        printf '%s' "$$" > "${_rt_lock_dir}/pid" 2>/dev/null || true
-    fi
+    local _rt_lock=""
+    _acquire_lock "${PID_DIR}/${name}.restart.lock" _rt_lock 20 "restart '${name}'" || return 1
 
     log_info "Restarting tunnel '${name}'..."
     _record_reconnect "$name" "manual_restart"
     stop_tunnel "$name" || true
     sleep 1
-    start_tunnel "$name" || { log_error "Failed to restart tunnel '${name}'"; _rt_unlock; return 1; }
-    _rt_unlock
+    start_tunnel "$name" || { log_error "Failed to restart tunnel '${name}'"; _release_lock _rt_lock; return 1; }
+    _release_lock _rt_lock
 }
 
 start_all_tunnels() {
@@ -2811,7 +2760,7 @@ verify_host_fingerprint() {
 security_audit() {
     local score=100 issues=0 warnings=0
 
-    printf "\n${BOLD_CYAN}═══ TunnelForge Security Audit ═══${RESET}\n\n"
+    print_section_header "TunnelForge Security Audit"
 
     # 1. SSH key permissions
     printf "${BOLD}[1/6] SSH Key Permissions${RESET}\n"
@@ -3255,7 +3204,7 @@ server_setup() {
         return 1
     fi
 
-    printf "\n${BOLD_CYAN}═══ TunnelForge Server Setup ═══${RESET}\n"
+    print_section_header "TunnelForge Server Setup"
     printf "${DIM}Hardening this server for receiving SSH tunnel connections${RESET}\n"
 
     printf "\nThis will:\n"
@@ -3274,7 +3223,7 @@ server_setup() {
     _server_setup_fail2ban || true
     _server_setup_sysctl || true
 
-    printf "\n${BOLD_GREEN}═══ Server Setup Complete ═══${RESET}\n"
+    print_section_header "Server Setup Complete" green
     printf "${DIM}Your server is now hardened for SSH tunnel connections.${RESET}\n"
     printf "${DIM}Run 'tunnelforge audit' to verify security posture.${RESET}\n\n"
     return 0
@@ -3298,7 +3247,7 @@ _server_setup_remote() {
         return 1
     fi
 
-    printf "\n${BOLD_CYAN}═══ Remote Server Setup ═══${RESET}\n"
+    print_section_header "Remote Server Setup"
     printf "${DIM}Target: %s@%s${RESET}\n\n" "$user" "$host"
     printf "This will enable on the remote server:\n"
     printf "  - AllowTcpForwarding yes    ${DIM}(required for -D/-L/-R)${RESET}\n"
@@ -3631,7 +3580,7 @@ _obfs_setup_stunnel() {
         log_info "Obfuscation enabled for profile '${name}'"
     fi
 
-    printf "\n${BOLD_CYAN}═══ TLS Obfuscation Setup ═══${RESET}\n"
+    print_section_header "TLS Obfuscation Setup"
     printf "${DIM}Configuring stunnel on %s@%s to accept TLS on port %s${RESET}\n\n" "$user" "$host" "$obfs_port"
 
     printf "This will:\n"
@@ -3678,7 +3627,7 @@ _obfs_setup_stunnel_direct() {
         return 1
     fi
 
-    printf "\n${BOLD_CYAN}═══ TLS Obfuscation Setup ═══${RESET}\n" >/dev/tty
+    print_section_header "TLS Obfuscation Setup" cyan tty
     printf "${DIM}Configuring stunnel on %s@%s (port %s → %s)${RESET}\n\n" "$user" "$host" "$obfs_port" "$ssh_port" >/dev/tty
 
     _obfs_remote_ssh _osd_prof || { log_error "Cannot build SSH command"; return 1; }
@@ -3882,7 +3831,7 @@ _obfs_show_client_config() {
     _pub_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | grep -oE 'src [0-9.]+' | cut -d' ' -f2) || true
     if [[ -n "$_pub_ip" ]]; then _host="$_pub_ip"; fi
 
-    printf "\n${BOLD_CYAN}═══ Client Connection Info ═══${RESET}\n"
+    print_section_header "Client Connection Info"
     printf "${DIM}Users connect to this server via TLS+PSK on port ${_olport}${RESET}\n\n"
 
     printf "${BOLD}Server address:${RESET}  %s:%s\n" "$_host" "$_olport"
@@ -4640,7 +4589,7 @@ _menu_service() {
 
     while true; do
         clear >/dev/tty 2>/dev/null || true
-        printf "\n${BOLD_CYAN}═══ Service Manager: %s ═══${RESET}\n\n" "$name" >/dev/tty
+        print_section_header "Service Manager: ${name}" cyan tty
 
         printf "  ${CYAN}1${RESET}) Generate service file\n" >/dev/tty
         printf "  ${CYAN}2${RESET}) Enable + start service\n" >/dev/tty
@@ -4809,7 +4758,7 @@ restore_tunnelforge() {
 _menu_backup_restore() {
     while true; do
         clear >/dev/tty 2>/dev/null || true
-        printf "\n${BOLD_CYAN}═══ Backup & Restore ═══${RESET}\n\n" >/dev/tty
+        print_section_header "Backup & Restore" cyan tty
 
         printf "  ${CYAN}1${RESET}) Create backup now\n" >/dev/tty
         printf "  ${CYAN}2${RESET}) Restore from latest backup\n" >/dev/tty
@@ -4856,7 +4805,7 @@ uninstall_tunnelforge() {
         return 1
     fi
 
-    printf "\n${BOLD_RED}═══ TunnelForge Uninstall ═══${RESET}\n\n"
+    print_section_header "TunnelForge Uninstall" red
     printf "This will remove:\n"
     printf "  - All tunnel profiles and configuration\n"
     printf "  - Systemd service files\n"
@@ -4972,7 +4921,7 @@ update_tunnelforge() {
         return 1
     fi
 
-    printf "\n${BOLD_CYAN}═══ TunnelForge Update ═══${RESET}\n\n" >/dev/tty
+    print_section_header "TunnelForge Update" cyan tty
 
     local _script_path="${INSTALL_DIR}/tunnelforge.sh"
     if [[ ! -f "$_script_path" ]]; then
@@ -6089,7 +6038,7 @@ Chrome:
 _menu_telegram() {
     while true; do
         clear >/dev/tty 2>/dev/null || true
-        printf "\n${BOLD_CYAN}═══ Telegram Notifications ═══${RESET}\n\n" >/dev/tty
+        print_section_header "Telegram Notifications" cyan tty
 
         local _tg_status_icon="${RED}●${RESET}"
         if _telegram_enabled; then
@@ -6641,7 +6590,7 @@ DIAGRAM
         _wiz_read "Local bind address" bind "${_ws_prof[LOCAL_BIND_ADDR]:-127.0.0.1}"
         if _wiz_quit; then return 1; fi
         if _wiz_back; then return 2; fi
-        if ! { validate_ip "$bind" || validate_ip6 "$bind" || [[ "$bind" == "localhost" ]] || [[ "$bind" == "*" ]]; }; then
+        if ! validate_bind_addr "$bind"; then
             printf "  ${RED}Invalid bind address: ${bind}${RESET}\n" >/dev/tty; continue
         fi
         (( ++_ss )) ;;
@@ -6687,7 +6636,7 @@ DIAGRAM
         _wiz_read "Local bind address" bind "${_wlf_prof[LOCAL_BIND_ADDR]:-127.0.0.1}"
         if _wiz_quit; then return 1; fi
         if _wiz_back; then return 2; fi
-        if ! { validate_ip "$bind" || validate_ip6 "$bind" || [[ "$bind" == "localhost" ]] || [[ "$bind" == "*" ]]; }; then
+        if ! validate_bind_addr "$bind"; then
             printf "  ${RED}Invalid bind address: ${bind}${RESET}\n" >/dev/tty; continue
         fi
         (( ++_ls )) ;;
@@ -6749,7 +6698,7 @@ DIAGRAM
         _wiz_read "Remote bind address (on SSH server)" bind "${_wrf_prof[LOCAL_BIND_ADDR]:-127.0.0.1}"
         if _wiz_quit; then return 1; fi
         if _wiz_back; then return 2; fi
-        if ! { validate_ip "$bind" || validate_ip6 "$bind" || [[ "$bind" == "localhost" ]] || [[ "$bind" == "*" ]]; }; then
+        if ! validate_bind_addr "$bind"; then
             printf "  ${RED}Invalid bind address: ${bind}${RESET}\n" >/dev/tty; continue
         fi
         (( ++_rs )) ;;
@@ -6843,7 +6792,7 @@ DIAGRAM
         fi
         if _wiz_quit; then return 1; fi
         if _wiz_back; then (( --_js )); continue; fi
-        if ! { validate_ip "$bind" || validate_ip6 "$bind" || [[ "$bind" == "localhost" ]] || [[ "$bind" == "*" ]]; }; then
+        if ! validate_bind_addr "$bind"; then
             printf "  ${RED}Invalid bind address: ${bind}${RESET}\n" >/dev/tty; continue
         fi
         (( ++_js )) ;;
@@ -7521,7 +7470,7 @@ _edit_profile_menu() {
             5)  local bval pval
                 _read_tty "  Bind address" bval "${_eprof[LOCAL_BIND_ADDR]:-127.0.0.1}" || true
                 _read_tty "  Local port" pval "${_eprof[LOCAL_PORT]:-}" || true
-                if ! { validate_ip "$bval" || validate_ip6 "$bval" || [[ "$bval" == "localhost" ]] || [[ "$bval" == "*" ]]; }; then
+                if ! validate_bind_addr "$bval"; then
                     log_error "Invalid bind address — changes discarded"; _press_any_key
                 elif ! validate_port "$pval"; then
                     log_error "Invalid port — changes discarded"; _press_any_key
@@ -8699,7 +8648,7 @@ _menu_stop_tunnel() {
 _menu_ssh_keys() {
     while true; do
         clear >/dev/tty 2>/dev/null || true
-        printf "\n${BOLD_CYAN}═══ SSH Key Management ═══${RESET}\n\n" >/dev/tty
+        print_section_header "SSH Key Management" cyan tty
         printf "  ${CYAN}1${RESET}) Generate new SSH key\n" >/dev/tty
         printf "  ${CYAN}2${RESET}) Deploy key to server\n" >/dev/tty
         printf "  ${CYAN}3${RESET}) Check key permissions\n" >/dev/tty
@@ -8781,7 +8730,7 @@ _menu_service_select() {
 _menu_fingerprint() {
     while true; do
         clear >/dev/tty 2>/dev/null || true
-        printf "\n${BOLD_CYAN}═══ SSH Host Fingerprint Verification ═══${RESET}\n\n" >/dev/tty
+        print_section_header "SSH Host Fingerprint Verification" cyan tty
 
         local _mf_choice
         printf "  ${CYAN}1${RESET}) Enter host manually\n" >/dev/tty
@@ -8956,21 +8905,9 @@ _bw_record() {
     local bw_file="${BW_HISTORY_DIR}/${name}.dat"
     [[ -d "$BW_HISTORY_DIR" ]] || mkdir -p "$BW_HISTORY_DIR" 2>/dev/null || true
 
-    # Light mkdir lock for append+trim
-    local _bw_lock="${bw_file}.lck"
-    local _bw_try=0
-    while ! mkdir "$_bw_lock" 2>/dev/null; do
-        local _bw_stale_pid=""
-        read -r _bw_stale_pid < "${_bw_lock}/pid" 2>/dev/null || true
-        if [[ -n "$_bw_stale_pid" ]] && ! kill -0 "$_bw_stale_pid" 2>/dev/null; then
-            rm -f "${_bw_lock}/pid" 2>/dev/null || true
-            rmdir "$_bw_lock" 2>/dev/null || true
-            continue
-        fi
-        if (( ++_bw_try >= 3 )); then return 0; fi
-        sleep 0.1
-    done
-    printf '%s' "$$" > "${_bw_lock}/pid" 2>/dev/null || true
+    # Light lock for append+trim
+    local _bw_lock_state=""
+    _acquire_lock "${bw_file}.lock" _bw_lock_state 3 "bw record" || return 0
 
     # printf '%(%s)T' is a bash 4.2+ builtin — no fork needed for timestamp
     local _now_epoch
@@ -8998,8 +8935,7 @@ _bw_record() {
         fi
     fi
 
-    rm -f "${_bw_lock}/pid" 2>/dev/null || true
-    rmdir "$_bw_lock" 2>/dev/null || true
+    _release_lock _bw_lock_state
 }
 
 # Read last N bandwidth deltas from history (optimized: no regex per line)
