@@ -877,7 +877,10 @@ save_settings() {
     local tmp_file
     tmp_file=$(mktemp "${TMP_DIR}/config.XXXXXX")
 
-    mkdir -p "$(dirname "$config_file")" 2>/dev/null || true
+    if ! mkdir -p "$(dirname "$config_file")" 2>/dev/null; then
+        log_error "Failed to create config directory: $(dirname "$config_file")"
+        _ss_unlock; return 1
+    fi
 
     cat > "$tmp_file" <<'HEADER'
 # ============================================================================
@@ -898,7 +901,9 @@ HEADER
     } >> "$tmp_file"
 
     # Set permissions before mv so there's no window of insecure perms
-    chmod 600 "$tmp_file" 2>/dev/null || true
+    if ! chmod 600 "$tmp_file" 2>/dev/null; then
+        log_warn "Could not set permissions on config temp file"
+    fi
     # mv fails across filesystems (/tmp → /etc), fall back to cp to same-dir temp then mv
     if mv "$tmp_file" "$config_file" 2>/dev/null || \
        { cp "$tmp_file" "${config_file}.tmp.$$" 2>/dev/null && \
@@ -934,16 +939,20 @@ init_directories() {
             }
         fi
     done
-    chmod 700 "$CONFIG_DIR"      2>/dev/null || true
-    chmod 700 "$SSH_CONTROL_DIR" 2>/dev/null || true
-    chmod 700 "$LOG_DIR"         2>/dev/null || true
-    chmod 700 "$PROFILES_DIR"    2>/dev/null || true
-    chmod 700 "$PID_DIR"         2>/dev/null || true
-    chmod 700 "$BACKUP_DIR"      2>/dev/null || true
-    chmod 700 "$DATA_DIR"        2>/dev/null || true
-    chmod 700 "$BW_HISTORY_DIR"      2>/dev/null || true
-    chmod 700 "$RECONNECT_LOG_DIR"   2>/dev/null || true
-    chmod 755 "$INSTALL_DIR"     2>/dev/null || true
+    local _chmod_fail=0
+    chmod 700 "$CONFIG_DIR"      2>/dev/null || { log_warn "Failed to set permissions on ${CONFIG_DIR}"; ((_chmod_fail++)); }
+    chmod 700 "$SSH_CONTROL_DIR" 2>/dev/null || { log_warn "Failed to set permissions on ${SSH_CONTROL_DIR}"; ((_chmod_fail++)); }
+    chmod 700 "$LOG_DIR"         2>/dev/null || { log_warn "Failed to set permissions on ${LOG_DIR}"; ((_chmod_fail++)); }
+    chmod 700 "$PROFILES_DIR"    2>/dev/null || { log_warn "Failed to set permissions on ${PROFILES_DIR}"; ((_chmod_fail++)); }
+    chmod 700 "$PID_DIR"         2>/dev/null || { log_warn "Failed to set permissions on ${PID_DIR}"; ((_chmod_fail++)); }
+    chmod 700 "$BACKUP_DIR"      2>/dev/null || { log_warn "Failed to set permissions on ${BACKUP_DIR}"; ((_chmod_fail++)); }
+    chmod 700 "$DATA_DIR"        2>/dev/null || { log_warn "Failed to set permissions on ${DATA_DIR}"; ((_chmod_fail++)); }
+    chmod 700 "$BW_HISTORY_DIR"      2>/dev/null || { log_warn "Failed to set permissions on ${BW_HISTORY_DIR}"; ((_chmod_fail++)); }
+    chmod 700 "$RECONNECT_LOG_DIR"   2>/dev/null || { log_warn "Failed to set permissions on ${RECONNECT_LOG_DIR}"; ((_chmod_fail++)); }
+    chmod 755 "$INSTALL_DIR"     2>/dev/null || { log_warn "Failed to set permissions on ${INSTALL_DIR}"; ((_chmod_fail++)); }
+    if (( _chmod_fail > 0 )); then
+        log_warn "${_chmod_fail} directory permission(s) could not be set — check ownership"
+    fi
     log_debug "Directories initialized"
 }
 
@@ -1087,7 +1096,10 @@ load_profile() {
 _save_profile_data() {
     local file="$1"
     local -n _data_ref="$2"
-    mkdir -p "$(dirname "$file")" 2>/dev/null || true
+    if ! mkdir -p "$(dirname "$file")" 2>/dev/null; then
+        log_error "Failed to create profile directory: $(dirname "$file")"
+        return 1
+    fi
 
     # Acquire file-level lock to prevent concurrent writer races
     local _spd_lock_fd="" _spd_lock_dir=""
@@ -1136,7 +1148,9 @@ _save_profile_data() {
     } > "$tmp_file"
 
     # Set permissions before mv so there's no window of insecure perms
-    chmod 600 "$tmp_file" 2>/dev/null || true
+    if ! chmod 600 "$tmp_file" 2>/dev/null; then
+        log_warn "Could not set permissions on profile temp file"
+    fi
     # mv fails across filesystems (/tmp → /opt), fall back to cp to same-dir temp then mv
     if ! { mv "$tmp_file" "$file" 2>/dev/null || \
            { cp "$tmp_file" "${file}.tmp.$$" 2>/dev/null && \
@@ -1173,10 +1187,13 @@ delete_profile() {
         stop_tunnel "$name" || log_warn "Could not stop tunnel '${name}'"
     fi
 
-    rm -f "$profile_file" 2>/dev/null || true
-    rm -f "${PID_DIR}/${name}.pid"         2>/dev/null || true
-    rm -f "${BW_HISTORY_DIR}/${name}.dat"  2>/dev/null || true
-    rm -f "${RECONNECT_LOG_DIR}/${name}.log" 2>/dev/null || true
+    if ! rm -f "$profile_file" 2>/dev/null || [[ -f "$profile_file" ]]; then
+        log_error "Failed to delete profile file: ${profile_file}"
+        return 1
+    fi
+    rm -f "${PID_DIR}/${name}.pid"         2>/dev/null || log_warn "Could not remove PID file for '${name}'"
+    rm -f "${BW_HISTORY_DIR}/${name}.dat"  2>/dev/null || log_warn "Could not remove bandwidth data for '${name}'"
+    rm -f "${RECONNECT_LOG_DIR}/${name}.log" 2>/dev/null || log_warn "Could not remove reconnect log for '${name}'"
     log_success "Profile '${name}' deleted"
 }
 
@@ -1207,7 +1224,7 @@ update_profile_field() {
     local -A _upf
     load_profile "$name" _upf || return 1
     _upf["$field"]="$value"
-    save_profile "$name" _upf
+    save_profile "$name" _upf || { log_error "Failed to update field '${field}' in profile '${name}'"; return 1; }
 }
 
 # ============================================================================
@@ -2503,19 +2520,34 @@ enable_kill_switch() {
     fi
 
     # Insert jump to chain (avoid duplicates)
+    local _ks_jump_fail=0
     if ! iptables -C OUTPUT -j "$_TF_CHAIN" 2>/dev/null; then
-        iptables -I OUTPUT 1 -j "$_TF_CHAIN" 2>/dev/null || true
+        if ! iptables -I OUTPUT 1 -j "$_TF_CHAIN" 2>/dev/null; then
+            log_error "Failed to insert kill switch into OUTPUT chain"
+            ((_ks_jump_fail++))
+        fi
     fi
     if ! iptables -C FORWARD -j "$_TF_CHAIN" 2>/dev/null; then
-        iptables -I FORWARD 1 -j "$_TF_CHAIN" 2>/dev/null || true
+        if ! iptables -I FORWARD 1 -j "$_TF_CHAIN" 2>/dev/null; then
+            log_warn "Failed to insert kill switch into FORWARD chain"
+        fi
     fi
     if [[ "$_has_ip6tables" == true ]]; then
         if ! ip6tables -C OUTPUT -j "$_TF_CHAIN" 2>/dev/null; then
-            ip6tables -I OUTPUT 1 -j "$_TF_CHAIN" 2>/dev/null || true
+            if ! ip6tables -I OUTPUT 1 -j "$_TF_CHAIN" 2>/dev/null; then
+                log_warn "Failed to insert IPv6 kill switch into OUTPUT chain"
+            fi
         fi
         if ! ip6tables -C FORWARD -j "$_TF_CHAIN" 2>/dev/null; then
-            ip6tables -I FORWARD 1 -j "$_TF_CHAIN" 2>/dev/null || true
+            if ! ip6tables -I FORWARD 1 -j "$_TF_CHAIN" 2>/dev/null; then
+                log_warn "Failed to insert IPv6 kill switch into FORWARD chain"
+            fi
         fi
+    fi
+
+    if (( _ks_jump_fail > 0 )); then
+        log_error "Kill switch NOT active — failed to insert into OUTPUT chain"
+        return 1
     fi
 
     log_success "Kill switch enabled for '${name}' (allow ${ssh_ip}:${ssh_port})"
@@ -2636,14 +2668,23 @@ generate_ssh_key() {
 
     local key_dir
     key_dir=$(dirname "$key_path")
-    mkdir -p "$key_dir" 2>/dev/null || true
-    chmod 700 "$key_dir" 2>/dev/null || true
+    if ! mkdir -p "$key_dir" 2>/dev/null; then
+        log_error "Failed to create SSH key directory: ${key_dir}"
+        return 1
+    fi
+    if ! chmod 700 "$key_dir" 2>/dev/null; then
+        log_warn "Failed to set permissions on ${key_dir}"
+    fi
 
     log_info "Generating ${key_type} SSH key..."
 
     if ssh-keygen -t "$key_type" -f "$key_path" -C "$comment" -N "" 2>/dev/null; then
-        chmod 600 "$key_path" 2>/dev/null || true
-        chmod 644 "${key_path}.pub" 2>/dev/null || true
+        if ! chmod 600 "$key_path" 2>/dev/null; then
+            log_error "Failed to set permissions on private key ${key_path} — removing insecure key"
+            rm -f "$key_path" "${key_path}.pub" 2>/dev/null
+            return 1
+        fi
+        chmod 644 "${key_path}.pub" 2>/dev/null || log_warn "Failed to set permissions on ${key_path}.pub"
         log_success "SSH key generated: ${key_path}"
         log_info "Public key:"
         printf "  %s\n" "$(cat "${key_path}.pub" 2>/dev/null)"
@@ -3627,7 +3668,10 @@ _obfs_setup_stunnel() {
         # Auto-enable if they proceed
         _os_prof[OBFS_MODE]="stunnel"
         _os_prof[OBFS_PORT]="$obfs_port"
-        save_profile "$name" _os_prof 2>/dev/null || true
+        if ! save_profile "$name" _os_prof 2>/dev/null; then
+            log_error "Failed to save obfuscation setting to profile '${name}'"
+            return 1
+        fi
         log_info "Obfuscation enabled for profile '${name}'"
     fi
 
@@ -4515,8 +4559,10 @@ generate_service() {
         return 1
     }
 
-    chmod 644 "$unit_file" 2>/dev/null || true
-    systemctl daemon-reload 2>/dev/null || true
+    chmod 644 "$unit_file" 2>/dev/null || log_warn "Failed to set permissions on ${unit_file}"
+    if ! systemctl daemon-reload 2>/dev/null; then
+        log_warn "systemctl daemon-reload failed — service may not be available until next reload"
+    fi
 
     log_success "Service file created: ${unit_file}"
     printf "\n${DIM}Manage with:${RESET}\n"
@@ -4679,7 +4725,10 @@ backup_tunnelforge() {
     local backup_name="tunnelforge_backup_${timestamp}.tar.gz"
     local backup_path="${BACKUP_DIR}/${backup_name}"
 
-    mkdir -p "$BACKUP_DIR" 2>/dev/null || true
+    if ! mkdir -p "$BACKUP_DIR" 2>/dev/null; then
+        log_error "Failed to create backup directory: ${BACKUP_DIR}"
+        return 1
+    fi
 
     log_info "Creating backup: ${backup_name}..."
 
@@ -4790,12 +4839,16 @@ restore_tunnelforge() {
     if tar xzf "$backup_file" -C / --no-same-owner --no-same-permissions "${_tar_safe_opts[@]}" 2>/dev/null; then
         log_success "Backup restored successfully"
         log_info "Reapplying directory permissions..."
-        init_directories 2>/dev/null || true
+        if ! init_directories 2>/dev/null; then
+            log_warn "Could not reapply directory permissions after restore"
+        fi
         # Secure config and profile files
-        find "${CONFIG_DIR}" -type f -exec chmod 600 {} \; 2>/dev/null || true
-        find "${PROFILES_DIR}" -type f -exec chmod 600 {} \; 2>/dev/null || true
+        find "${CONFIG_DIR}" -type f -exec chmod 600 {} \; 2>/dev/null || log_warn "Could not set permissions on config files"
+        find "${PROFILES_DIR}" -type f -exec chmod 600 {} \; 2>/dev/null || log_warn "Could not set permissions on profile files"
         log_info "Reloading settings..."
-        load_settings || true
+        if ! load_settings; then
+            log_warn "Could not reload settings after restore — restart may be required"
+        fi
     else
         log_error "Failed to restore backup"
         return 1
@@ -10142,7 +10195,9 @@ cli_main() {
     shift 2>/dev/null || true
 
     # Ensure runtime directories exist for all commands
-    init_directories 2>/dev/null || true
+    if ! init_directories 2>/dev/null; then
+        log_warn "Runtime directory setup incomplete — some operations may fail"
+    fi
 
     case "$command" in
         # ── Tunnel commands ──
